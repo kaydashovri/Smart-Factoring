@@ -1,0 +1,219 @@
+name: Infra
+
+# Раскатка общей инфраструктуры VDS (infra/docker-compose.yml: postgres и keycloak на все стенды).
+#   push в main с изменениями infra/** - автоматически
+#   workflow_dispatch                  - вручную
+#
+# Адрес и пользователь VDS - переменные репозитория, ключи и пароль администратора - секреты репозитория.
+# Настройки postgres и keycloak (администраторы, лимиты, каталог, тестовый пользователь realm smart-factoring-test)
+# берутся из Environment test: инфраструктура одна на все стенды, её настройки живут рядом с настройками test.
+# См. README.md
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - "infra/**"
+      - ".github/workflows/infra.yml"
+      - ".github/actions/vds-ssh/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# перезапуск postgres/keycloak посреди другого такого же перезапуска ни к чему
+concurrency:
+  group: deploy-infra
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy infra
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: test
+
+    env:
+      # если не задан - каталог infra рядом с каталогом стенда test: /home/deploy/smart-factoring/test -> .../infra
+      VDS_INFRA_DIR: ${{ vars.VDS_INFRA_DIR }}
+      VDS_DIR: ${{ vars.VDS_DIR }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check configuration
+        env:
+          VDS_HOST: ${{ vars.VDS_HOST }}
+          VDS_USER: ${{ vars.VDS_USER }}
+          VDS_SSH_KEY: ${{ secrets.VDS_SSH_KEY }}
+          VDS_KNOWN_HOSTS: ${{ secrets.VDS_KNOWN_HOSTS }}
+          POSTGRES_USER_ADMIN: ${{ vars.POSTGRES_USER_ADMIN }}
+          POSTGRES_PASSWORD_ADMIN: ${{ secrets.POSTGRES_PASSWORD_ADMIN }}
+          KEYCLOAK_ADMIN: ${{ vars.KEYCLOAK_ADMIN }}
+          KEYCLOAK_ADMIN_PASSWORD: ${{ secrets.KEYCLOAK_ADMIN_PASSWORD }}
+          KEYCLOAK_DB_USER: ${{ vars.KEYCLOAK_DB_USER }}
+          KEYCLOAK_DB_PASSWORD: ${{ secrets.KEYCLOAK_DB_PASSWORD }}
+          KEYCLOAK_TEST_USER: ${{ vars.KEYCLOAK_TEST_USER }}
+          KEYCLOAK_TEST_USER_PASSWORD: ${{ secrets.KEYCLOAK_TEST_USER_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$VDS_INFRA_DIR" ] || [ -n "$VDS_DIR" ] || missing=" VDS_INFRA_DIR (или VDS_DIR окружения test)"
+          for name in VDS_HOST VDS_USER VDS_SSH_KEY VDS_KNOWN_HOSTS POSTGRES_USER_ADMIN POSTGRES_PASSWORD_ADMIN \
+                      KEYCLOAK_ADMIN KEYCLOAK_ADMIN_PASSWORD KEYCLOAK_DB_USER KEYCLOAK_DB_PASSWORD KEYCLOAK_TEST_USER KEYCLOAK_TEST_USER_PASSWORD; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Не заданы (репозиторий или Environment test):$missing"
+            exit 1
+          fi
+          infra_dir="${VDS_INFRA_DIR:-$(dirname "$VDS_DIR")/infra}"
+          echo "INFRA_DIR=$infra_dir" >> "$GITHUB_ENV"
+          echo "Каталог infra на VDS: $infra_dir" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup SSH
+        uses: ./.github/actions/vds-ssh
+        with:
+          host: ${{ vars.VDS_HOST }}
+          user: ${{ vars.VDS_USER }}
+          ssh-key: ${{ secrets.VDS_SSH_KEY }}
+          known-hosts: ${{ secrets.VDS_KNOWN_HOSTS }}
+
+      - name: Render .env
+        env:
+          POSTGRES_USER_ADMIN: ${{ vars.POSTGRES_USER_ADMIN }}
+          POSTGRES_PASSWORD_ADMIN: ${{ secrets.POSTGRES_PASSWORD_ADMIN }}
+          POSTGRES_PORT: ${{ vars.POSTGRES_PORT }}
+          POSTGRES_CPUS: ${{ vars.POSTGRES_CPUS }}
+          POSTGRES_MEM_LIMIT: ${{ vars.POSTGRES_MEM_LIMIT }}
+          VDS_HOST: ${{ vars.VDS_HOST }}
+          KEYCLOAK_ADMIN: ${{ vars.KEYCLOAK_ADMIN }}
+          KEYCLOAK_ADMIN_PASSWORD: ${{ secrets.KEYCLOAK_ADMIN_PASSWORD }}
+          KEYCLOAK_DB_USER: ${{ vars.KEYCLOAK_DB_USER }}
+          KEYCLOAK_DB_PASSWORD: ${{ secrets.KEYCLOAK_DB_PASSWORD }}
+          KEYCLOAK_PORT: ${{ vars.KEYCLOAK_PORT }}
+          KEYCLOAK_PUBLIC_URL: ${{ vars.KEYCLOAK_PUBLIC_URL }}
+          KEYCLOAK_CPUS: ${{ vars.KEYCLOAK_CPUS }}
+          KEYCLOAK_MEM_LIMIT: ${{ vars.KEYCLOAK_MEM_LIMIT }}
+          KEYCLOAK_TEST_USER: ${{ vars.KEYCLOAK_TEST_USER }}
+          KEYCLOAK_TEST_USER_PASSWORD: ${{ secrets.KEYCLOAK_TEST_USER_PASSWORD }}
+          KEYCLOAK_TEST_GATEWAY_URL: ${{ vars.KEYCLOAK_TEST_GATEWAY_URL }}
+          KEYCLOAK_TEST_UI_URL: ${{ vars.KEYCLOAK_TEST_UI_URL }}
+          # порты gateway и UI стенда test: из них по умолчанию строятся redirect URI Swagger UI и UI в realm test
+          GATEWAY_PORT: ${{ vars.GATEWAY_PORT }}
+          UI_PORT: ${{ vars.UI_PORT }}
+          # TLS на входе VDS (п. 1.1-5): домен, для которого Caddy получит сертификаты app|api|auth.<домен>, и стенд за ним
+          TLS_DOMAIN: ${{ vars.TLS_DOMAIN }}
+          TLS_STAND: ${{ vars.TLS_STAND }}
+          KEYCLOAK_BIND: ${{ vars.KEYCLOAK_BIND }}
+        run: |
+          invalid=""
+          check() { [ -z "${!1}" ] || [[ "${!1}" =~ $2 ]] || invalid="$invalid $1='${!1}' ($3);"; }
+          port='^([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$'
+          for name in POSTGRES_MEM_LIMIT KEYCLOAK_MEM_LIMIT; do
+            check "$name" '^[0-9]+[kKmMgG]$' "нужна единица: 512m, 1g"
+          done
+          for name in POSTGRES_CPUS KEYCLOAK_CPUS; do
+            check "$name" '^[0-9]+(\.[0-9]+)?$' "число ядер: 1, 0.5"
+          done
+          for name in POSTGRES_PORT KEYCLOAK_PORT GATEWAY_PORT UI_PORT; do
+            check "$name" "$port" "порт 1-65535"
+          done
+          for name in KEYCLOAK_PUBLIC_URL KEYCLOAK_TEST_GATEWAY_URL KEYCLOAK_TEST_UI_URL; do
+            check "$name" '^https?://[^/[:space:]]+$' "адрес без пути и / на конце: http://203.0.113.10:8180"
+          done
+          check TLS_DOMAIN '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$' "домен без схемы и порта: stand.example.ru или 203-0-113-10.sslip.io"
+          check TLS_STAND '^[a-z0-9][a-z0-9_-]*$' "имя проекта compose стенда: smart-factoring-test"
+          check KEYCLOAK_BIND '^(0\.0\.0\.0|127\.0\.0\.1)$' "0.0.0.0 - порт открыт наружу, 127.0.0.1 - только ssh-туннель"
+          # логин подставляется в realm-файл (JSON) как есть
+          check KEYCLOAK_TEST_USER '^[A-Za-z0-9._-]+$' "латиница, цифры, . _ -"
+          # имя роли postgres: без кавычек в SQL - только строчная латиница, цифры и _
+          check KEYCLOAK_DB_USER '^[a-z_][a-z0-9_]{0,62}$' "строчная латиница, цифры, _; не с цифры"
+          # пароли подставляются в realm-файл (JSON) и в .env в одинарных кавычках
+          bad_chars="['\"\\\\]"
+          for name in POSTGRES_PASSWORD_ADMIN KEYCLOAK_ADMIN_PASSWORD KEYCLOAK_DB_PASSWORD KEYCLOAK_TEST_USER_PASSWORD; do
+            if [[ "${!name}" =~ $bad_chars ]]; then
+              invalid="$invalid $name (без кавычек и обратной косой черты);"
+            fi
+          done
+          if [ -n "$invalid" ]; then
+            echo "::error::Некорректные переменные:$invalid"
+            exit 1
+          fi
+
+          host="$(printf '%s' "$VDS_HOST" | tr -d '[:space:]')"
+          if [ -n "$TLS_DOMAIN" ]; then
+            # с TLS адреса по умолчанию - https-имена прокси
+            keycloak_public_url="${KEYCLOAK_PUBLIC_URL:-https://auth.${TLS_DOMAIN}}"
+            test_gateway_url="${KEYCLOAK_TEST_GATEWAY_URL:-https://api.${TLS_DOMAIN}}"
+            test_ui_url="${KEYCLOAK_TEST_UI_URL:-https://app.${TLS_DOMAIN}}"
+          else
+            keycloak_public_url="${KEYCLOAK_PUBLIC_URL:-http://${host}:${KEYCLOAK_PORT:-8180}}"
+            test_gateway_url="${KEYCLOAK_TEST_GATEWAY_URL:-http://${host}:${GATEWAY_PORT:-8090}}"
+            test_ui_url="${KEYCLOAK_TEST_UI_URL:-http://${host}:${UI_PORT:-8070}}"
+          fi
+          echo "Keycloak: ${keycloak_public_url}, redirect Swagger UI test: ${test_gateway_url}, redirect UI test: ${test_ui_url}" >> "$GITHUB_STEP_SUMMARY"
+
+          umask 077
+          {
+            echo "POSTGRES_USER_ADMIN='${POSTGRES_USER_ADMIN}'"
+            echo "POSTGRES_PASSWORD_ADMIN='${POSTGRES_PASSWORD_ADMIN}'"
+            echo "POSTGRES_PORT=${POSTGRES_PORT:-5432}"
+            echo "POSTGRES_CPUS=${POSTGRES_CPUS:-1}"
+            echo "POSTGRES_MEM_LIMIT=${POSTGRES_MEM_LIMIT:-512m}"
+            echo "KEYCLOAK_ADMIN='${KEYCLOAK_ADMIN}'"
+            echo "KEYCLOAK_ADMIN_PASSWORD='${KEYCLOAK_ADMIN_PASSWORD}'"
+            echo "KEYCLOAK_DB_USER='${KEYCLOAK_DB_USER}'"
+            echo "KEYCLOAK_DB_PASSWORD='${KEYCLOAK_DB_PASSWORD}'"
+            echo "KEYCLOAK_PORT=${KEYCLOAK_PORT:-8180}"
+            echo "KEYCLOAK_PUBLIC_URL=${keycloak_public_url}"
+            echo "KEYCLOAK_CPUS=${KEYCLOAK_CPUS:-1}"
+            echo "KEYCLOAK_MEM_LIMIT=${KEYCLOAK_MEM_LIMIT:-1g}"
+            echo "KEYCLOAK_TEST_USER=${KEYCLOAK_TEST_USER}"
+            echo "KEYCLOAK_TEST_USER_PASSWORD='${KEYCLOAK_TEST_USER_PASSWORD}'"
+            echo "KEYCLOAK_TEST_GATEWAY_URL=${test_gateway_url}"
+            echo "KEYCLOAK_TEST_UI_URL=${test_ui_url}"
+            echo "KEYCLOAK_BIND=${KEYCLOAK_BIND:-0.0.0.0}"
+            # TLS-прокси: сервис proxy запускается профилем tls, только с доменом
+            echo "TLS_DOMAIN=${TLS_DOMAIN}"
+            echo "TLS_STAND=${TLS_STAND:-smart-factoring-test}"
+            echo "UI_PORT=${UI_PORT:-8070}"
+            echo "GATEWAY_PORT=${GATEWAY_PORT:-8090}"
+            if [ -n "$TLS_DOMAIN" ]; then echo "COMPOSE_PROFILES=tls"; fi
+          } > infra.env
+
+      - name: Upload files
+        run: |
+          ssh vds "mkdir -p '$INFRA_DIR'"
+          scp infra/docker-compose.yml vds:"$INFRA_DIR/docker-compose.yml"
+          # realm-файлы и скрипты keycloak: только актуальные, удалённый из репозитория не должен остаться на VDS
+          ssh vds "rm -rf '$INFRA_DIR/keycloak' && mkdir -p '$INFRA_DIR/keycloak'"
+          scp -r infra/keycloak/. vds:"$INFRA_DIR/keycloak/"
+          ssh vds "rm -rf '$INFRA_DIR/caddy' && mkdir -p '$INFRA_DIR/caddy'"
+          scp -r infra/caddy/. vds:"$INFRA_DIR/caddy/"
+          scp infra.env vds:"$INFRA_DIR/.env"
+          ssh vds "chmod 600 '$INFRA_DIR/.env'"
+
+      # контейнеры пересоздаются, только если изменились их настройки; данные в volume сохраняются
+      - name: Pull and start postgres
+        run: |
+          # pull с повтором: единичный обрыв загрузки большого слоя не должен валить выкатку
+          ssh vds "cd '$INFRA_DIR' && for attempt in 1 2 3; do docker compose pull --quiet && break; [ \$attempt = 3 ] && exit 1; echo \"pull failed, retry \$attempt\"; sleep 15; done"
+          ssh vds "cd '$INFRA_DIR' && docker compose up -d --remove-orphans --wait --wait-timeout 120 postgres"
+
+      # повторяемо: создаёт базу keycloak и пользователя KEYCLOAK_DB_USER, если их нет, и выставляет пароль из секрета
+      - name: Prepare keycloak database
+        run: |
+          ssh vds 'cd "'"$INFRA_DIR"'" && set -a && . ./.env && set +a && docker compose exec -T postgres psql -U "$POSTGRES_USER_ADMIN" -d postgres -v ON_ERROR_STOP=1 -v user="$KEYCLOAK_DB_USER" -v pw="$KEYCLOAK_DB_PASSWORD" < keycloak/init-db.sql'
+
+      # первый старт keycloak - до пары минут: сборка конфигурации, схема базы, импорт realm
+      - name: Start keycloak
+        run: |
+          ssh vds "cd '$INFRA_DIR' && docker compose up -d --remove-orphans --wait --wait-timeout 300"
+
+      - name: Status
+        if: always()
+        run: |
+          ssh vds "cd '$INFRA_DIR' && docker compose ps" || true
+          ssh vds "cd '$INFRA_DIR' && docker compose logs --tail 50 postgres" || true
+          ssh vds "cd '$INFRA_DIR' && docker compose logs --tail 100 keycloak" || true
+          ssh vds "cd '$INFRA_DIR' && docker compose logs --tail 50 proxy" 2>/dev/null || true

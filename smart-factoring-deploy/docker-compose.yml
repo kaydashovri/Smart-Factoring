@@ -1,0 +1,199 @@
+# Стенд smart-factoring (test или prod): backend + gateway + ui + ml (сервис моделей).
+# Переменные берутся из .env рядом с файлом: на VDS его пишет deploy workflow, локально - копия .env.example
+#
+# Postgres и keycloak общие для всех стендов и раскатываются отдельно (infra/docker-compose.yml, workflow infra.yml):
+# backend ходит в postgres через сеть smart-factoring-db, у стенда в нём своя база и свой пользователь;
+# gateway берёт ключи подписи токенов у keycloak через сеть smart-factoring-auth, у стенда в нём свой realm.
+#
+# Снаружи доступны ui и gateway; backend - только внутри сети стенда:
+#   браузер -> ui :UI_PORT (nginx: статика, /api -> gateway) -> gateway:GATEWAY_PORT -> backend:BACKEND_PORT
+#   клиент  -> gateway :GATEWAY_PORT -> backend:BACKEND_PORT -> postgres:5432 (сеть smart-factoring-db)
+#   backend -> ml:8000 (PD и задержка оплаты), ml -> backend (LLM только через backend)
+# Порты приложений задаются через SERVER_PORT: Spring Boot берёт его вместо server.port из application.yml
+name: ${COMPOSE_PROJECT_NAME:-smart-factoring}
+
+# Логи контейнеров: json-file с ротацией - не больше 5 файлов по 10 МБ на сервис. Без неё логи (в них логины
+# пользователей) растут без предела и хранятся бессрочно (smart-factoring-backend docs/security.md, «Жизненный цикл данных»)
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  backend:
+    image: ghcr.io/monbar921/smart-factoring-backend:${BACKEND_TAG:?BACKEND_TAG is required}
+    restart: unless-stopped
+    logging: *logging
+    # в образе нет ENTRYPOINT, команда запуска задаётся здесь
+    command: [ "java", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar" ]
+    # backend переживает недоступность ml (оценки получат «ошибку оценки»), ждать его healthcheck не нужно
+    depends_on:
+      ml:
+        condition: service_started
+    # postgres в другом compose-проекте, depends_on на него невозможен:
+    # если он недоступен, backend падает на старте и перезапускается (restart: unless-stopped)
+    networks:
+      - default
+      - db
+    environment:
+      # подставляются в ${...} в application.yml backend.
+      # ':-' в compose подставляет значение и для пустой переменной: пустая строка в Spring перекрыла бы его default
+      POSTGRES_JDBC: jdbc:postgresql://postgres:5432/${POSTGRES_DB:?POSTGRES_DB is required}?socketTimeout=60
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_SCHEMA: ${POSTGRES_SCHEMA:?POSTGRES_SCHEMA is required}
+      POSTGRES_POOL: ${POSTGRES_POOL:-smart_factoring_backend}
+      SERVER_PORT: ${BACKEND_PORT:-8080}
+      # модели PD и задержки: http - сервис ml стенда, stub - встроенная заглушка backend
+      ML_MODE: ${ML_MODE:-http}
+      ML_BASE_URL: http://ml:8000
+      # LLM: stub - шаблонные тексты без LLM, gigachat - GigaChat API, onprem - LLM в контуре банка с API вида OpenAI
+      # (vLLM, Ollama), off - без черновика сообщения клиенту
+      LLM_MODE: ${LLM_MODE:-stub}
+      # названия клиента и покупателя, ИНН, ОГРН и номер УПД уходят в LLM метками (backend Р-73); false - как есть
+      LLM_MASK: ${LLM_MASK:-true}
+      # LLM_MODE=onprem: адрес API до /chat/completions (http://ollama:11434/v1), модель на сервере и ключ, если нужен
+      ONPREM_LLM_URL: ${ONPREM_LLM_URL:-}
+      ONPREM_LLM_MODEL: ${ONPREM_LLM_MODEL:-}
+      ONPREM_LLM_API_KEY: ${ONPREM_LLM_API_KEY:-}
+      # карточку и предложения видит только менеджер клиента (backend Р-75): коды менеджеров - атрибут manager_code
+      # пользователя в Keycloak (infra/keycloak/manager-setup.sh, Р-90); роль supervisor и гостевой вход видят всех;
+      # MANAGER_SCOPE=false - проверка выключена
+      MANAGER_SCOPE: ${MANAGER_SCOPE:-true}
+      # одновременных запросов к GigaChat, не больше лимита тарифа (Freemium - 1 поток)
+      LLM_PARALLELISM: ${LLM_PARALLELISM:-8}
+      # предел токенов ответа на текст карточки; моделям с «мышлением» в контуре (DeepSeek-R1, Qwen3) - 2048 и больше
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-512}
+      # поле model запроса: GigaChat-2 (базовая), GigaChat-2-Pro, GigaChat-2-Max, GigaChat-3-Lightning, GigaChat-3-Pro, GigaChat-3-Ultra
+      GIGACHAT_MODEL: ${GIGACHAT_MODEL:-GigaChat-2}
+      # ключ авторизации GigaChat API (Base64 client_id:client_secret), нужен только при LLM_MODE=gigachat
+      GIGACHAT_AUTH_KEY: ${GIGACHAT_AUTH_KEY:-}
+      GIGACHAT_SCOPE: ${GIGACHAT_SCOPE:-GIGACHAT_API_PERS}
+      # сертификаты GigaChat выданы НУЦ Минцифры, которого нет в JDK: корневой и выпускающие - из ./certs
+      GIGACHAT_CA_CERT: /certs/russian_trusted_root_ca.pem
+    volumes:
+      - ./certs:/certs:ro
+    # сервер моделей на самом VDS (LLM_MODE=onprem): ONPREM_LLM_URL=http://host.docker.internal:11434/v1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # куча JVM - 75% от mem_limit (MaxRAMPercentage), число потоков GC/пулов JVM считает от cpus
+    cpus: ${BACKEND_CPUS:-1}
+    mem_limit: ${BACKEND_MEM_LIMIT:-1g}
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -qO- http://localhost:$${SERVER_PORT}/actuator/health | grep -q UP" ]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 6
+
+  ml:
+    image: ghcr.io/monbar921/smart-factoring-ml:${ML_TAG:?ML_TAG is required}
+    restart: unless-stopped
+    logging: *logging
+    # наружу не публикуется: в ml ходит только backend по сети стенда
+    environment:
+      # процессов uvicorn: оценки считаются на CPU, больше cpus смысла нет
+      WEB_CONCURRENCY: ${ML_WORKERS:-1}
+      LOG_LEVEL: ${ML_LOG_LEVEL:-INFO}
+      # LLM для моделей - только через backend (GigaChat напрямую не вызывается)
+      BACKEND_LLM_URL: http://backend:${BACKEND_PORT:-8080}/internal/rest/llm
+      # модели: по умолчанию обученные pd-1.0 и delay-1.0 (модуль с create()), heuristic - эвристики сервиса
+      PD_MODEL_MODULE: ${PD_MODEL_MODULE:-app.models.pd_trained}
+      DELAY_MODEL_MODULE: ${DELAY_MODEL_MODULE:-app.models.delay_trained}
+    cpus: ${ML_CPUS:-1}
+    mem_limit: ${ML_MEM_LIMIT:-512m}
+    # в python:slim нет curl/wget - проверка средствами python
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/health')" ]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 6
+
+  gateway:
+    image: ghcr.io/monbar921/smart-factoring-gateway:${GATEWAY_TAG:?GATEWAY_TAG is required}
+    restart: unless-stopped
+    logging: *logging
+    command: [ "java", "-XX:MaxRAMPercentage=75.0", "-jar", "app.jar" ]
+    # backend нужен gateway только при проксировании, не при старте: пока backend поднимается, gateway отвечает 5xx
+    depends_on:
+      backend:
+        condition: service_started
+    environment:
+      # подставляется в ${...} в application.yml gateway
+      BACKEND_URI: http://backend:${BACKEND_PORT:-8080}
+      SERVER_PORT: ${GATEWAY_PORT:-8090}
+      # iss токенов realm стенда - публичный адрес keycloak, тот же, что видит браузер
+      KEYCLOAK_ISSUER_URI: ${KEYCLOAK_PUBLIC_URL:?KEYCLOAK_PUBLIC_URL is required}/realms/${KEYCLOAK_REALM:?KEYCLOAK_REALM is required}
+      # ключи подписи - напрямую из keycloak по сети smart-factoring-auth
+      KEYCLOAK_JWK_SET_URI: http://keycloak:8080/realms/${KEYCLOAK_REALM}/protocol/openid-connect/certs
+      # гостевой вход «Запуск демо»: gateway сам получает токен демо-пользователя, пароль в браузер не попадает
+      GUEST_ENABLED: ${GUEST_ENABLED:-false}
+      KEYCLOAK_TOKEN_URI: http://keycloak:8080/realms/${KEYCLOAK_REALM}/protocol/openid-connect/token
+      GUEST_CLIENT_ID: ${GUEST_CLIENT_ID:-smart-factoring-guest}
+      GUEST_CLIENT_SECRET: ${GUEST_CLIENT_SECRET:-}
+      GUEST_USERNAME: ${GUEST_USERNAME:-demo}
+      GUEST_PASSWORD: ${GUEST_PASSWORD:-}
+    networks:
+      - default
+      - auth
+      - edge
+    # gateway слушает тот же порт, что и публикуется на VDS. С TLS (https://api.<TLS_DOMAIN>, infra) -
+    # GATEWAY_BIND=127.0.0.1: снаружи только https
+    ports:
+      - "${GATEWAY_BIND:-0.0.0.0}:${GATEWAY_PORT:-8090}:${GATEWAY_PORT:-8090}"
+    cpus: ${GATEWAY_CPUS:-0.5}
+    mem_limit: ${GATEWAY_MEM_LIMIT:-512m}
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -qO- http://localhost:$${SERVER_PORT}/actuator/health | grep -q UP" ]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 6
+
+  ui:
+    image: ghcr.io/monbar921/smart-factoring-ui:${UI_TAG:?UI_TAG is required}
+    restart: unless-stopped
+    logging: *logging
+    # nginx находит gateway через DNS docker при каждом запросе: стартует и без него, пока gateway поднимается - 502
+    depends_on:
+      gateway:
+        condition: service_started
+    environment:
+      SERVER_PORT: ${UI_PORT:-8070}
+      # /api проксируется в gateway по сети стенда: UI и API на одном origin, CORS не нужен
+      GATEWAY_URI: http://gateway:${GATEWAY_PORT:-8090}
+      # пишутся в config.js для браузера: вход пользователя на странице keycloak realm стенда
+      KEYCLOAK_URL: ${KEYCLOAK_PUBLIC_URL:?KEYCLOAK_PUBLIC_URL is required}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:?KEYCLOAK_REALM is required}
+      KEYCLOAK_CLIENT_ID: ${KEYCLOAK_UI_CLIENT_ID:-smart-factoring-ui}
+      # кнопка «Запуск демо» на странице входа - вместе с гостевым входом gateway
+      GUEST_LOGIN: ${GUEST_ENABLED:-false}
+    # TLS-прокси infra ходит в UI по сети smart-factoring-edge; с TLS - UI_BIND=127.0.0.1: снаружи только https
+    networks:
+      - default
+      - edge
+    ports:
+      - "${UI_BIND:-0.0.0.0}:${UI_PORT:-8070}:${UI_PORT:-8070}"
+    cpus: ${UI_CPUS:-0.25}
+    mem_limit: ${UI_MEM_LIMIT:-128m}
+    # localhost в alpine - сначала ::1, а nginx слушает только IPv4
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -qO- http://127.0.0.1:$${SERVER_PORT}/healthz | grep -q UP" ]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 6
+
+networks:
+  # создаётся infra/docker-compose.yml: сначала раскатить infra, потом стенды
+  db:
+    external: true
+    name: smart-factoring-db
+  auth:
+    external: true
+    name: smart-factoring-auth
+  edge:
+    external: true
+    name: smart-factoring-edge

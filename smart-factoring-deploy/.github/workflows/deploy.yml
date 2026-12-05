@@ -1,0 +1,364 @@
+name: Deploy
+
+# Раскатка docker-compose.yml на VDS.
+#   repository_dispatch (event_type: deploy) - из CI/CD smart-factoring-backend / -gateway / -ui / -ml
+#                                              после сборки образа,
+#                                              client_payload: { service, branch, image, tag, digest, sha }
+#   workflow_dispatch                        - ручной деплой/откат: окружение + сервис (или "все") + тег образа
+#
+# Ветка сервиса -> окружение: main -> prod, всё остальное -> test.
+# Обновляется тег только пришедшего сервиса, теги остальных берутся из текущего .env на VDS
+# (если стенд ещё пустой - тег ветки окружения: test или main).
+# Postgres общий для стендов и раскатывается отдельно (workflow infra.yml) - здесь только база/пользователь стенда.
+# Адрес и пользователь VDS - переменные репозитория, ключи - секреты репозитория,
+# настройки стенда - в GitHub Environments test/prod, см. README.md
+on:
+  repository_dispatch:
+    types: [ deploy ]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Окружение
+        type: choice
+        options: [ test, prod ]
+        default: test
+      service:
+        description: Сервис ("все" - backend, gateway, ui и ml с одним тегом, например test или main)
+        type: choice
+        options: [ backend, gateway, ui, ml, все ]
+        default: backend
+      tag:
+        description: Тег образа (short sha, test, main)
+        required: true
+        default: test
+
+permissions:
+  contents: read
+
+jobs:
+  target:
+    name: Resolve target
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.resolve.outputs.environment }}
+      service: ${{ steps.resolve.outputs.service }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      # значения из payload/inputs идут только через env и проверяются, в shell не подставляются напрямую
+      - name: Resolve environment, service and tag
+        id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          PAYLOAD_SERVICE: ${{ github.event.client_payload.service }}
+          PAYLOAD_BRANCH: ${{ github.event.client_payload.branch }}
+          PAYLOAD_TAG: ${{ github.event.client_payload.tag }}
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+          INPUT_SERVICE: ${{ inputs.service }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$EVENT" = "repository_dispatch" ]; then
+            if [ "$PAYLOAD_BRANCH" = "main" ]; then environment=prod; else environment=test; fi
+            service="${PAYLOAD_SERVICE#smart-factoring-}"
+            tag="$PAYLOAD_TAG"
+          else
+            environment="$INPUT_ENVIRONMENT"
+            service="$INPUT_SERVICE"
+            tag="$INPUT_TAG"
+          fi
+          case "$service" in
+            backend|gateway|ui|ml) ;;
+            все) service=all ;;
+            *) echo "::error::Неизвестный сервис: '$service'"; exit 1 ;;
+          esac
+          if ! [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Некорректный тег образа: '$tag'"
+            exit 1
+          fi
+          echo "environment=$environment" >> "$GITHUB_OUTPUT"
+          echo "service=$service" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "$service" = "all" ]; then name="smart-factoring-{backend,gateway,ui,ml}"; else name="smart-factoring-$service"; fi
+          echo "Deploy $name:$tag -> $environment" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy ${{ needs.target.outputs.service }} to ${{ needs.target.outputs.environment }}
+    needs: target
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ needs.target.outputs.environment }}
+    # деплои в одно окружение идут строго по очереди, начатый не прерывается:
+    # иначе два сервиса одновременно перезаписали бы .env друг друга
+    concurrency:
+      group: deploy-${{ needs.target.outputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      # GITHUB_TOKEN этого репозитория используется на VDS для docker login в ghcr.io на время pull
+      packages: read
+
+    env:
+      ENVIRONMENT: ${{ needs.target.outputs.environment }}
+      SERVICE: ${{ needs.target.outputs.service }}
+      SERVICE_TAG: ${{ needs.target.outputs.tag }}
+      VDS_HOST: ${{ vars.VDS_HOST }}
+      VDS_USER: ${{ vars.VDS_USER }}
+      VDS_DIR: ${{ vars.VDS_DIR }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check configuration
+        env:
+          VDS_SSH_KEY: ${{ secrets.VDS_SSH_KEY }}
+          VDS_KNOWN_HOSTS: ${{ secrets.VDS_KNOWN_HOSTS }}
+          POSTGRES_USER: ${{ vars.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          POSTGRES_SCHEMA: ${{ vars.POSTGRES_SCHEMA }}
+          POSTGRES_DB: ${{ vars.POSTGRES_DB }}
+        run: |
+          missing=""
+          for name in VDS_HOST VDS_USER VDS_SSH_KEY VDS_KNOWN_HOSTS VDS_DIR POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD POSTGRES_SCHEMA; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::В окружении $ENVIRONMENT не заданы:$missing"
+            exit 1
+          fi
+
+      - name: Setup SSH
+        uses: ./.github/actions/vds-ssh
+        with:
+          host: ${{ vars.VDS_HOST }}
+          user: ${{ vars.VDS_USER }}
+          ssh-key: ${{ secrets.VDS_SSH_KEY }}
+          known-hosts: ${{ secrets.VDS_KNOWN_HOSTS }}
+
+      # тег пришедшего сервиса (при "все" - всех) - из dispatch/запуска, остальных - как сейчас на стенде
+      - name: Resolve image tags
+        id: tags
+        run: |
+          current="$(ssh vds "cat '$VDS_DIR/.env' 2>/dev/null" || true)"
+          if [ "$ENVIRONMENT" = "prod" ]; then branch_tag=main; else branch_tag=test; fi
+          for service in backend gateway ui ml; do
+            key="${service^^}_TAG"
+            if [ "$SERVICE" = "all" ] || [ "$service" = "$SERVICE" ]; then
+              tag="$SERVICE_TAG"
+            else
+              tag="$(printf '%s\n' "$current" | sed -n "s/^${key}=//p" | tail -n 1)"
+              tag="${tag:-$branch_tag}"
+            fi
+            if ! [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+              echo "::error::Некорректный $key на стенде: '$tag'"
+              exit 1
+            fi
+            echo "${service}=${tag}" >> "$GITHUB_OUTPUT"
+            echo "- smart-factoring-${service}: \`${tag}\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      # до любых изменений на VDS: иначе .env с несуществующим тегом остаётся на стенде,
+      # и следующий деплой другого сервиса возьмёт этот тег оттуда
+      - name: Check images exist
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BACKEND_TAG: ${{ steps.tags.outputs.backend }}
+          GATEWAY_TAG: ${{ steps.tags.outputs.gateway }}
+          UI_TAG: ${{ steps.tags.outputs.ui }}
+          ML_TAG: ${{ steps.tags.outputs.ml }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin > /dev/null
+          missing=0
+          for image in "smart-factoring-backend:$BACKEND_TAG" "smart-factoring-gateway:$GATEWAY_TAG" "smart-factoring-ui:$UI_TAG" "smart-factoring-ml:$ML_TAG"; do
+            if docker manifest inspect "ghcr.io/monbar921/$image" > /dev/null 2>&1; then
+              echo "ok: $image"
+            else
+              echo "::error::Образ ghcr.io/monbar921/$image не найден или нет доступа (Manage Actions access пакета)"
+              missing=1
+            fi
+          done
+          docker logout ghcr.io > /dev/null
+          exit $missing
+
+      - name: Check infra is deployed
+        run: |
+          for network in smart-factoring-db smart-factoring-auth smart-factoring-edge; do
+            if ! ssh vds "docker network inspect $network > /dev/null 2>&1"; then
+              echo "::error::На VDS нет сети $network: сначала раскатите общую инфраструктуру (Actions → Infra → Run workflow)"
+              exit 1
+            fi
+          done
+
+      - name: Render .env
+        env:
+          BACKEND_TAG: ${{ steps.tags.outputs.backend }}
+          GATEWAY_TAG: ${{ steps.tags.outputs.gateway }}
+          UI_TAG: ${{ steps.tags.outputs.ui }}
+          ML_TAG: ${{ steps.tags.outputs.ml }}
+          POSTGRES_USER: ${{ vars.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          POSTGRES_SCHEMA: ${{ vars.POSTGRES_SCHEMA }}
+          POSTGRES_DB: ${{ vars.POSTGRES_DB }}
+          POSTGRES_POOL: ${{ vars.POSTGRES_POOL }}
+          COMPOSE_PROJECT_NAME: ${{ vars.COMPOSE_PROJECT_NAME }}
+          VDS_HOST: ${{ vars.VDS_HOST }}
+          KEYCLOAK_PUBLIC_URL: ${{ vars.KEYCLOAK_PUBLIC_URL }}
+          KEYCLOAK_PORT: ${{ vars.KEYCLOAK_PORT }}
+          KEYCLOAK_REALM: ${{ vars.KEYCLOAK_REALM }}
+          BACKEND_PORT: ${{ vars.BACKEND_PORT }}
+          BACKEND_CPUS: ${{ vars.BACKEND_CPUS }}
+          BACKEND_MEM_LIMIT: ${{ vars.BACKEND_MEM_LIMIT }}
+          GATEWAY_PORT: ${{ vars.GATEWAY_PORT }}
+          GATEWAY_CPUS: ${{ vars.GATEWAY_CPUS }}
+          GATEWAY_MEM_LIMIT: ${{ vars.GATEWAY_MEM_LIMIT }}
+          UI_PORT: ${{ vars.UI_PORT }}
+          UI_BIND: ${{ vars.UI_BIND }}
+          GATEWAY_BIND: ${{ vars.GATEWAY_BIND }}
+          UI_CPUS: ${{ vars.UI_CPUS }}
+          UI_MEM_LIMIT: ${{ vars.UI_MEM_LIMIT }}
+          KEYCLOAK_UI_CLIENT_ID: ${{ vars.KEYCLOAK_UI_CLIENT_ID }}
+          ML_MODE: ${{ vars.ML_MODE }}
+          ML_CPUS: ${{ vars.ML_CPUS }}
+          ML_MEM_LIMIT: ${{ vars.ML_MEM_LIMIT }}
+          ML_WORKERS: ${{ vars.ML_WORKERS }}
+          LLM_MODE: ${{ vars.LLM_MODE }}
+          LLM_MASK: ${{ vars.LLM_MASK }}
+          ONPREM_LLM_URL: ${{ vars.ONPREM_LLM_URL }}
+          ONPREM_LLM_MODEL: ${{ vars.ONPREM_LLM_MODEL }}
+          ONPREM_LLM_API_KEY: ${{ secrets.ONPREM_LLM_API_KEY }}
+          MANAGER_SCOPE: ${{ vars.MANAGER_SCOPE }}
+          LLM_PARALLELISM: ${{ vars.LLM_PARALLELISM }}
+          LLM_MAX_TOKENS: ${{ vars.LLM_MAX_TOKENS }}
+          GIGACHAT_MODEL: ${{ vars.GIGACHAT_MODEL }}
+          GIGACHAT_SCOPE: ${{ vars.GIGACHAT_SCOPE }}
+          GIGACHAT_AUTH_KEY: ${{ secrets.GIGACHAT_AUTH_KEY }}
+          GUEST_ENABLED: ${{ vars.GUEST_ENABLED }}
+          GUEST_USERNAME: ${{ vars.GUEST_USERNAME }}
+          GUEST_CLIENT_SECRET: ${{ secrets.GUEST_CLIENT_SECRET }}
+          GUEST_PASSWORD: ${{ secrets.GUEST_PASSWORD }}
+        run: |
+          # ошибки в переменных окружения ловим здесь, а не на VDS: число без единицы в mem_limit - это байты
+          invalid=""
+          check() { [ -z "${!1}" ] || [[ "${!1}" =~ $2 ]] || invalid="$invalid $1='${!1}' ($3);"; }
+          check KEYCLOAK_PUBLIC_URL '^https?://[^/[:space:]]+$' "адрес без пути и / на конце: http://203.0.113.10:8180"
+          check KEYCLOAK_REALM '^[A-Za-z0-9._-]+$' "имя realm: латиница, цифры, . _ -"
+          check KEYCLOAK_UI_CLIENT_ID '^[A-Za-z0-9._-]+$' "id клиента: латиница, цифры, . _ -"
+          check LLM_MODE '^(stub|gigachat|onprem|off)$' "stub, gigachat, onprem или off"
+          check LLM_MASK '^(true|false)$' "true или false"
+          check ONPREM_LLM_URL '^https?://[^[:space:]]+$' "адрес API до /chat/completions: http://ollama:11434/v1"
+          check ONPREM_LLM_MODEL '^[A-Za-z0-9._:/-]+$' "имя модели на сервере: qwen2.5:7b-instruct, t-tech/T-lite-it-1.0"
+          check MANAGER_SCOPE '^(true|false)$' "true или false"
+          check LLM_PARALLELISM '^[1-9][0-9]{0,2}$' "число одновременных запросов: 1, 8"
+          check LLM_MAX_TOKENS '^[1-9][0-9]{1,4}$' "предел токенов ответа: 512, 2048"
+          check GIGACHAT_MODEL '^[A-Za-z0-9._:-]+$' "имя модели: GigaChat-2, GigaChat-2-Pro"
+          check GIGACHAT_SCOPE '^GIGACHAT_API_(PERS|B2B|CORP)$' "GIGACHAT_API_PERS, GIGACHAT_API_B2B или GIGACHAT_API_CORP"
+          check GIGACHAT_AUTH_KEY '^[A-Za-z0-9+/=]+$' "ключ авторизации в Base64"
+          # без ключа backend с LLM_MODE=gigachat не стартует - ловим до деплоя
+          if [ "$LLM_MODE" = "gigachat" ] && [ -z "$GIGACHAT_AUTH_KEY" ]; then
+            invalid="$invalid LLM_MODE=gigachat без секрета GIGACHAT_AUTH_KEY;"
+          fi
+          # без адреса и модели backend с LLM_MODE=onprem не стартует - ловим до деплоя
+          if [ "$LLM_MODE" = "onprem" ] && { [ -z "$ONPREM_LLM_URL" ] || [ -z "$ONPREM_LLM_MODEL" ]; }; then
+            invalid="$invalid LLM_MODE=onprem без переменных ONPREM_LLM_URL и ONPREM_LLM_MODEL;"
+          fi
+          check GUEST_ENABLED '^(true|false)$' "true или false"
+          # без секретов gateway не получит токен демо-пользователя - ловим до деплоя
+          if [ "$GUEST_ENABLED" = "true" ] && { [ -z "$GUEST_CLIENT_SECRET" ] || [ -z "$GUEST_PASSWORD" ]; }; then
+            invalid="$invalid GUEST_ENABLED=true без секретов GUEST_CLIENT_SECRET и GUEST_PASSWORD;"
+          fi
+          check ML_MODE '^(http|stub)$' "http или stub"
+          check ML_WORKERS '^[1-9]$' "число процессов: 1-9"
+          for name in BACKEND_MEM_LIMIT GATEWAY_MEM_LIMIT UI_MEM_LIMIT ML_MEM_LIMIT; do
+            check "$name" '^[0-9]+[kKmMgG]$' "нужна единица: 512m, 1g"
+          done
+          for name in BACKEND_CPUS GATEWAY_CPUS UI_CPUS ML_CPUS; do
+            check "$name" '^[0-9]+(\.[0-9]+)?$' "число ядер: 1, 0.5"
+          done
+          for name in UI_BIND GATEWAY_BIND; do
+            check "$name" '^(0\.0\.0\.0|127\.0\.0\.1)$' "0.0.0.0 - порт открыт наружу, 127.0.0.1 - только через TLS-прокси"
+          done
+          for name in BACKEND_PORT GATEWAY_PORT UI_PORT; do
+            check "$name" '^([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$' "порт 1-65535"
+          done
+          if [ -n "$invalid" ]; then
+            echo "::error::Некорректные переменные окружения $ENVIRONMENT:$invalid"
+            exit 1
+          fi
+
+          umask 077
+          {
+            echo "COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME:-smart-factoring-${ENVIRONMENT}}"
+            echo "BACKEND_TAG=${BACKEND_TAG}"
+            echo "BACKEND_PORT=${BACKEND_PORT:-8080}"
+            echo "BACKEND_CPUS=${BACKEND_CPUS:-1}"
+            echo "BACKEND_MEM_LIMIT=${BACKEND_MEM_LIMIT:-1g}"
+            echo "GATEWAY_TAG=${GATEWAY_TAG}"
+            echo "GATEWAY_PORT=${GATEWAY_PORT:-8090}"
+            echo "GATEWAY_CPUS=${GATEWAY_CPUS:-0.5}"
+            echo "GATEWAY_MEM_LIMIT=${GATEWAY_MEM_LIMIT:-512m}"
+            echo "UI_TAG=${UI_TAG}"
+            echo "UI_PORT=${UI_PORT:-8070}"
+            echo "UI_BIND=${UI_BIND:-0.0.0.0}"
+            echo "GATEWAY_BIND=${GATEWAY_BIND:-0.0.0.0}"
+            echo "UI_CPUS=${UI_CPUS:-0.25}"
+            echo "UI_MEM_LIMIT=${UI_MEM_LIMIT:-128m}"
+            echo "ML_TAG=${ML_TAG}"
+            echo "ML_MODE=${ML_MODE:-http}"
+            echo "ML_CPUS=${ML_CPUS:-1}"
+            echo "ML_MEM_LIMIT=${ML_MEM_LIMIT:-512m}"
+            echo "ML_WORKERS=${ML_WORKERS:-1}"
+            echo "KEYCLOAK_UI_CLIENT_ID=${KEYCLOAK_UI_CLIENT_ID:-smart-factoring-ui}"
+            # так же, как в infra.yml: по умолчанию keycloak на VDS_HOST:KEYCLOAK_PORT, realm smart-factoring-<окружение>
+            host="$(printf '%s' "$VDS_HOST" | tr -d '[:space:]')"
+            echo "KEYCLOAK_PUBLIC_URL=${KEYCLOAK_PUBLIC_URL:-http://${host}:${KEYCLOAK_PORT:-8180}}"
+            echo "KEYCLOAK_REALM=${KEYCLOAK_REALM:-smart-factoring-${ENVIRONMENT}}"
+            echo "POSTGRES_USER='${POSTGRES_USER}'"
+            echo "POSTGRES_PASSWORD='${POSTGRES_PASSWORD}'"
+            echo "POSTGRES_SCHEMA='${POSTGRES_SCHEMA}'"
+            # пустое значение compose заменит на smart_factoring_backend
+            echo "POSTGRES_POOL='${POSTGRES_POOL}'"
+            echo "POSTGRES_DB='${POSTGRES_DB}'"
+            echo "LLM_MODE=${LLM_MODE:-stub}"
+            echo "LLM_PARALLELISM=${LLM_PARALLELISM:-8}"
+            echo "LLM_MAX_TOKENS=${LLM_MAX_TOKENS:-512}"
+            echo "GIGACHAT_MODEL=${GIGACHAT_MODEL:-GigaChat-2}"
+            echo "GIGACHAT_SCOPE=${GIGACHAT_SCOPE:-GIGACHAT_API_PERS}"
+            echo "GIGACHAT_AUTH_KEY='${GIGACHAT_AUTH_KEY}'"
+            echo "LLM_MASK=${LLM_MASK:-true}"
+            echo "ONPREM_LLM_URL='${ONPREM_LLM_URL}'"
+            echo "ONPREM_LLM_MODEL='${ONPREM_LLM_MODEL}'"
+            echo "ONPREM_LLM_API_KEY='${ONPREM_LLM_API_KEY}'"
+            echo "MANAGER_SCOPE=${MANAGER_SCOPE:-true}"
+            echo "GUEST_ENABLED=${GUEST_ENABLED:-false}"
+            echo "GUEST_USERNAME=${GUEST_USERNAME:-demo}"
+            echo "GUEST_CLIENT_SECRET='${GUEST_CLIENT_SECRET}'"
+            echo "GUEST_PASSWORD='${GUEST_PASSWORD}'"
+          } > deploy.env
+
+      - name: Upload files
+        run: |
+          ssh vds "mkdir -p '$VDS_DIR'"
+          scp docker-compose.yml vds:"$VDS_DIR/docker-compose.yml"
+          # сертификаты НУЦ Минцифры для TLS к GigaChat, монтируются в backend (./certs:/certs)
+          scp -r certs vds:"$VDS_DIR/"
+          scp deploy.env vds:"$VDS_DIR/.env"
+          ssh vds "chmod 600 '$VDS_DIR/.env'"
+
+      - name: Pull and start
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # токен живёт только пока идёт job, после pull сразу logout
+          printf '%s' "$GHCR_TOKEN" | ssh vds "docker login ghcr.io -u '${{ github.actor }}' --password-stdin"
+          ssh vds "cd '$VDS_DIR' && docker compose pull; rc=\$?; docker logout ghcr.io; exit \$rc"
+          ssh vds "cd '$VDS_DIR' && docker compose up -d --remove-orphans --wait --wait-timeout 180"
+
+      - name: Status
+        if: always()
+        run: |
+          ssh vds "cd '$VDS_DIR' && docker compose ps" || true
+          if [ "$SERVICE" = "all" ]; then services=""; else services="$SERVICE"; fi
+          ssh vds "cd '$VDS_DIR' && docker compose logs --tail 100 $services" || true
+
+      - name: Cleanup old images
+        if: success()
+        run: ssh vds "docker image prune -f --filter 'until=168h'"
